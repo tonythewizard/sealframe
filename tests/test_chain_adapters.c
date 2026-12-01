@@ -337,7 +337,9 @@ int main(void) {
                names[i], ctx.last_tx_id);
     }
 
+    pthread_mutex_lock(&rpc.mu);
     assert(rpc.derivations_verified == 2);
+    pthread_mutex_unlock(&rpc.mu);
 
     /* --- 3b. A8-SEC-04 (CHAIN-01): Strict JSON-RPC 2.0 negative tests (wrong id, empty tx_id, spoofed substring) --- */
     {

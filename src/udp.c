@@ -254,7 +254,7 @@ typedef struct {
     uint64_t           obj_len;
     uint64_t           total_chunks;
     fp_merkle_tree_t  *tree;
-    char               idx_path[PATH_MAX];
+    int                index_fd;
     struct sockaddr_in validated_peer;
     int                path_pending;
     struct sockaddr_in pending_peer;
@@ -317,6 +317,7 @@ static void udp_sess_free(udp_sess_t *s) {
     if (!s->active) return;
     sodium_memzero(s->tx_key, sizeof(s->tx_key));
     sodium_memzero(s->rx_key, sizeof(s->rx_key));
+    if (s->index_fd >= 0) close(s->index_fd);
     fp_merkle_tree_free(s->tree);
     if (s->obj_fd >= 0) close(s->obj_fd);
     memset(s, 0, sizeof(*s));
@@ -521,7 +522,7 @@ fp_err_t fp_udp_serve_fd(int udp_fd, const fp_udp_server_cfg_t *cfg) {
             s->obj_len = obj_len;
             s->total_chunks = total_chunks;
             s->tree = tree;
-            snprintf(s->idx_path, sizeof(s->idx_path), "%s", idx_path);
+            s->index_fd = !tree && total_chunks ? open(idx_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1;
             s->validated_peer = peer;
             s->path_pending = 0;
             s->last_active_ns = tnow;
@@ -612,7 +613,7 @@ fp_err_t fp_udp_serve_fd(int udp_fd, const fp_udp_server_cfg_t *cfg) {
             fp_merkle_proof_t proof;
             fp_err_t perr = s->tree
                 ? fp_merkle_tree_prove(s->tree, ci, &proof)
-                : fp_merkle_prove_from_index_file(s->idx_path, ci, &proof);
+                : fp_merkle_prove_from_index_fd(s->index_fd, ci, &proof);
             if (perr != FP_OK) continue;
             uint8_t raw_chunk[FP_CHUNK_SIZE];
             if (udp_pread_exact(s->obj_fd, raw_chunk, proof.chunk_len,

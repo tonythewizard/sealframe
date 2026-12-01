@@ -523,6 +523,7 @@ static fp_err_t handle_client(int cfd, const fp_net_server_cfg_t *cfg, fp_morph_
             return FP_ERR_NOT_FOUND;
         }
         uint64_t stotal = sobj_len > 0 ? (sobj_len + FP_CHUNK_SIZE - 1u) / FP_CHUNK_SIZE : 0;
+        int sidx_path_fd = -1;
         char sidx_path[PATH_MAX];
         sidx_path[0] = '\0';
         fp_merkle_tree_t *stree = stotal > 0
@@ -539,6 +540,7 @@ static fp_err_t handle_client(int cfd, const fp_net_server_cfg_t *cfg, fp_morph_
             /* RES-01: Keep Merkle tree in RAM for <= 1 GiB (~4 MiB); stream .fpm in O(1) RAM above 1 GiB */
             if (sobj_len > (1024ull << 20) &&
                 snprintf(sidx_path, sizeof(sidx_path), "%s.fpm", spath) < (int)sizeof(sidx_path)) {
+                sidx_path_fd = open(sidx_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
                 fp_merkle_tree_free(stree);
                 stree = NULL;
             }
@@ -577,7 +579,7 @@ static fp_err_t handle_client(int cfd, const fp_net_server_cfg_t *cfg, fp_morph_
                 fp_merkle_proof_t proof;
                 err = stree
                     ? fp_merkle_tree_prove(stree, ci, &proof)
-                    : fp_merkle_prove_from_index_file(sidx_path, ci, &proof);
+                    : fp_merkle_prove_from_index_fd(sidx_path_fd, ci, &proof);
                 if (err != FP_OK) break;
 
                 err = pread_exact(sfd, chunk_buf, proof.chunk_len, (off_t)(ci * FP_CHUNK_SIZE));
@@ -597,6 +599,7 @@ static fp_err_t handle_client(int cfd, const fp_net_server_cfg_t *cfg, fp_morph_
             if (err == FP_OK) err = chan_send(&ch, MSG_DONE, NULL, 0);
         }
 
+        if (sidx_path_fd >= 0) close(sidx_path_fd);
         fp_merkle_tree_free(stree);
         close(sfd);
         chan_wipe(&ch);
@@ -729,6 +732,7 @@ static fp_err_t handle_client(int cfd, const fp_net_server_cfg_t *cfg, fp_morph_
         }
     } else if (err == FP_OK && mode == FP_NET_MODE_MERKLE_STREAM && total_chunks > 0) {
         /* Multi-GB streaming server path: zero file-size malloc(), cached FPM1 Merkle index, pread() */
+        int idx_path_fd = -1;
         char idx_path[PATH_MAX];
         idx_path[0] = '\0';
         fp_merkle_tree_t *tree = fp_merkle_tree_build_file_cached(obj_path, &target_dna, NULL);
@@ -740,6 +744,7 @@ static fp_err_t handle_client(int cfd, const fp_net_server_cfg_t *cfg, fp_morph_
                 err = FP_ERR_INTEGRITY;
             } else if (obj_size > (1024ull << 20) &&
                        snprintf(idx_path, sizeof(idx_path), "%s.fpm", obj_path) < (int)sizeof(idx_path)) {
+                idx_path_fd = open(idx_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
                 fp_merkle_tree_free(tree);
                 tree = NULL;
             }
@@ -753,7 +758,7 @@ static fp_err_t handle_client(int cfd, const fp_net_server_cfg_t *cfg, fp_morph_
                 fp_merkle_proof_t proof;
                 err = tree
                     ? fp_merkle_tree_prove(tree, ci, &proof)
-                    : fp_merkle_prove_from_index_file(idx_path, ci, &proof);
+                    : fp_merkle_prove_from_index_fd(idx_path_fd, ci, &proof);
                 if (err != FP_OK) break;
 
                 err = pread_exact(obj_fd, chunk_buf, proof.chunk_len, (off_t)(ci * FP_CHUNK_SIZE));
@@ -771,6 +776,7 @@ static fp_err_t handle_client(int cfd, const fp_net_server_cfg_t *cfg, fp_morph_
                 free(cmsg);
                 sent_in_session++;
             }
+            if (idx_path_fd >= 0) close(idx_path_fd);
             fp_merkle_tree_free(tree);
         }
     }

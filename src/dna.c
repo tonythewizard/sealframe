@@ -722,9 +722,16 @@ fp_err_t fp_merkle_prove_from_index_file(const char *idx_path, uint64_t chunk_in
     int fd = open(idx_path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return FP_ERR_NOT_FOUND;
 
+    fp_err_t err = fp_merkle_prove_from_index_fd(fd, chunk_index, out_proof);
+    close(fd);
+    return err;
+}
+
+fp_err_t fp_merkle_prove_from_index_fd(int fd, uint64_t chunk_index,
+                                      fp_merkle_proof_t *out_proof) {
+    if (fd < 0 || !out_proof) return FP_ERR_INVALID;
     uint8_t hdr[FPM1_HDR_LEN];
     if (pread_all_fd_dna(fd, hdr, sizeof(hdr), 0) != 0 || memcmp(hdr, "FPM1", 4) != 0) {
-        close(fd);
         return FP_ERR_INTEGRITY;
     }
     uint64_t total_size = get_be64(hdr + 4);
@@ -732,7 +739,6 @@ fp_err_t fp_merkle_prove_from_index_file(const char *idx_path, uint64_t chunk_in
     uint32_t used = get_be32(hdr + 20);
     if (total_size == 0 || nchunks != chunks_for_size(total_size) ||
         chunk_index >= nchunks || used != (uint32_t)(2u * nchunks - 1u)) {
-        close(fd);
         return FP_ERR_BOUNDS;
     }
 
@@ -741,22 +747,33 @@ fp_err_t fp_merkle_prove_from_index_file(const char *idx_path, uint64_t chunk_in
     uint32_t depth = 0;
     uint32_t cur = 0;
     uint64_t lo = 0, hi = nchunks;
-    uint8_t nbuf[FPM1_NODE_LEN], sbuf[FPM1_NODE_LEN];
+    uint8_t nodes[2u * FPM1_NODE_LEN];
 
     while (hi - lo > 1) {
-        if (depth >= FP_MAX_PROOF_DEPTH || cur >= used) { close(fd); return FP_ERR_BOUNDS; }
-        off_t noff = (off_t)FPM1_HDR_LEN + (off_t)cur * (off_t)FPM1_NODE_LEN;
-        if (pread_all_fd_dna(fd, nbuf, sizeof(nbuf), noff) != 0) { close(fd); return FP_ERR_IO; }
-        uint32_t l = get_be32(nbuf + 32);
-        uint32_t r = get_be32(nbuf + 36);
-        if (l >= used || r >= used) { close(fd); return FP_ERR_INTEGRITY; }
-
+        if (depth >= FP_MAX_PROOF_DEPTH || cur >= used) { return FP_ERR_BOUNDS; }
         uint64_t split = lo + largest_pow2_lt(hi - lo);
-        uint32_t sib_id = (chunk_index < split) ? r : l;
-        off_t soff = (off_t)FPM1_HDR_LEN + (off_t)sib_id * (off_t)FPM1_NODE_LEN;
-        if (pread_all_fd_dna(fd, sbuf, sizeof(sbuf), soff) != 0) { close(fd); return FP_ERR_IO; }
-        memcpy(tmp_sib[depth], sbuf, FP_DNA_LEN);
-        if (chunk_index < split) {
+        int descend_left = chunk_index < split;
+        off_t noff = (off_t)FPM1_HDR_LEN + (off_t)cur * (off_t)FPM1_NODE_LEN;
+        /* The index writer lays out nodes in preorder. A right descent can
+         * usually read the parent and its left sibling in one syscall. */
+        int combined = !descend_left && cur + 1u < used;
+        if (combined && pread_all_fd_dna(fd, nodes, sizeof(nodes), noff) != 0)
+            combined = 0;
+        if (!combined && pread_all_fd_dna(fd, nodes, FPM1_NODE_LEN, noff) != 0)
+            return FP_ERR_IO;
+        uint32_t l = get_be32(nodes + 32);
+        uint32_t r = get_be32(nodes + 36);
+        if (l >= used || r >= used) { return FP_ERR_INTEGRITY; }
+
+        uint32_t sib_id = descend_left ? r : l;
+        const uint8_t *sibling = nodes + FPM1_NODE_LEN;
+        if (!combined || sib_id != cur + 1u) {
+            off_t soff = (off_t)FPM1_HDR_LEN + (off_t)sib_id * (off_t)FPM1_NODE_LEN;
+            if (pread_all_fd_dna(fd, nodes, FPM1_NODE_LEN, soff) != 0) { return FP_ERR_IO; }
+            sibling = nodes;
+        }
+        memcpy(tmp_sib[depth], sibling, FP_DNA_LEN);
+        if (descend_left) {
             tmp_right[depth] = 1;
             cur = l;
             hi = split;
@@ -767,7 +784,6 @@ fp_err_t fp_merkle_prove_from_index_file(const char *idx_path, uint64_t chunk_in
         }
         depth++;
     }
-    close(fd);
 
     memset(out_proof, 0, sizeof(*out_proof));
     out_proof->chunk_index = chunk_index;
