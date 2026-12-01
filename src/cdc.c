@@ -254,6 +254,7 @@ fp_err_t fp_cdc_ingest_file(const char *store_dir, const char *file_path,
 
     /* Fixed O(1) sliding window buffer = 2 * FP_CDC_MAX = 128 KiB */
     uint8_t window[FP_CDC_MAX * 2u];
+    size_t cursor = 0;
     size_t buffered = 0;
     int eof = 0;
 
@@ -266,6 +267,11 @@ fp_err_t fp_cdc_ingest_file(const char *store_dir, const char *file_path,
 
     while (err == FP_OK) {
         if (!eof && buffered < FP_CDC_MAX) {
+            /* Compact only when refilling. Cutting another chunk uses the
+             * existing contiguous suffix directly. */
+            if (cursor != 0 && buffered != 0)
+                memmove(window, window + cursor, buffered);
+            cursor = 0;
             size_t space = sizeof(window) - buffered;
             size_t got = fread(window + buffered, 1, space, in);
             if (got > 0) {
@@ -279,15 +285,15 @@ fp_err_t fp_cdc_ingest_file(const char *store_dir, const char *file_path,
         }
         if (buffered == 0) break;
 
-        size_t cut = (buffered < FP_CDC_MAX && !eof) ? 0 : fp_fastcdc_cut(window, buffered);
+        size_t cut = (buffered < FP_CDC_MAX && !eof) ? 0 : fp_fastcdc_cut(window + cursor, buffered);
         if (cut == 0) break;
 
         fp_dna_t cid;
-        err = fp_cdc_chunk_id(window, cut, &cid);
+        err = fp_cdc_chunk_id(window + cursor, cut, &cid);
         if (err != FP_OK) break;
 
         int was_new = 0;
-        err = store_chunk_if_missing(store_dir, &cid, window, cut, &was_new);
+        err = store_chunk_if_missing(store_dir, &cid, window + cursor, cut, &was_new);
         if (err != FP_OK) break;
 
         uint8_t entry[FPC1_ENTRY_LEN];
@@ -305,10 +311,8 @@ fp_err_t fp_cdc_ingest_file(const char *store_dir, const char *file_path,
             st.reused_bytes += cut;
         }
 
+        cursor += cut;
         buffered -= cut;
-        if (buffered > 0) {
-            memmove(window, window + cut, buffered);
-        }
     }
 
     fclose(in);

@@ -26,13 +26,51 @@
 #define BUNDLE_MAX_CHANGESET        (16u << 20)
 #define BUNDLE_MAX_TOTAL_CHANGESETS (32u << 20)
 #define BUNDLE_STREAM_BUF           65536u
+#define BUNDLE_SMALL_FILE_MAX        4096u
 
 static _Atomic uint64_t g_bundle_tmp_seq = 0;
 
+#define SQL_SCHEMA_CACHE_CAP 8u
+
+typedef struct {
+    int      valid;
+    char     table_name[128];
+    int64_t  main_schema_ver;
+    int64_t  temp_schema_ver;
+    int      fk_on;
+    int      rec_trig;
+    int      trusted_sch;
+    uint8_t  schema_hash[FP_DNA_LEN];
+    uint32_t col_count;
+    int      visible_cols;
+    uint8_t  visible_pk[256];
+    int      max_pk;
+    char     pk_cols[64][65];
+    int      pk_cols_ok;
+    uint32_t trig_count;
+    uint32_t inbound_cascade;
+} sql_schema_cache_entry_t;
+
+static int capture_authorizer(void *user_data, int action, const char *arg1, const char *arg2,
+                              const char *db_name, const char *trigger_name);
+
 struct fp_sql_ctx {
     sqlite3      *db;
+    const char   *capture_table;
     sqlite3_stmt *stmt_get_prog;
     sqlite3_stmt *stmt_set_prog;
+    sqlite3_stmt *stmt_schema_ver;
+    sqlite3_stmt *stmt_temp_schema_ver;
+    sqlite3_stmt *stmt_fk_check;
+    sqlite3_stmt *stmt_deps;
+    sqlite3_stmt *stmt_other_tables;
+    sqlite3_stmt *stmt_ins_hist;
+    sqlite3_stmt *stmt_del_hist;
+    sqlite3_stmt *stmt_get_hist;
+    int           cached_rec_trig;
+    int           pragma_dirty;
+    sql_schema_cache_entry_t schema_cache[SQL_SCHEMA_CACHE_CAP];
+    uint32_t                 schema_cache_next;
 };
 
 static void put_be16(uint8_t dst[2], uint16_t v) {
@@ -143,17 +181,28 @@ fp_err_t fp_sql_open(const char *db_path, fp_sql_ctx_t **out_ctx) {
         "  prev_seq INTEGER NOT NULL"
         ");";
 
-    if (sqlite3_exec(ctx->db, init_sql, NULL, NULL, NULL) != SQLITE_OK) {
+    if (sqlite3_exec(ctx->db, init_sql, NULL, NULL, NULL) != SQLITE_OK ||
+        sqlite3_set_authorizer(ctx->db, capture_authorizer, ctx) != SQLITE_OK) {
         fp_sql_close(ctx);
         return FP_ERR_IO;
     }
     if (sqlite3_prepare_v2(ctx->db, "SELECT seq, bundle_dna FROM _fp_progress WHERE id=1",
                            -1, &ctx->stmt_get_prog, NULL) != SQLITE_OK ||
         sqlite3_prepare_v2(ctx->db, "UPDATE _fp_progress SET seq=?, bundle_dna=? WHERE id=1",
-                           -1, &ctx->stmt_set_prog, NULL) != SQLITE_OK) {
+                           -1, &ctx->stmt_set_prog, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(ctx->db,
+                           "INSERT OR REPLACE INTO _fp_sql_history(seq, bundle_dna, prev_dna, prev_seq) VALUES(?,?,?,?);",
+                           -1, &ctx->stmt_ins_hist, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(ctx->db, "DELETE FROM _fp_sql_history WHERE seq=?;",
+                           -1, &ctx->stmt_del_hist, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(ctx->db,
+                           "SELECT prev_dna, prev_seq FROM _fp_sql_history WHERE seq=? AND bundle_dna=?;",
+                           -1, &ctx->stmt_get_hist, NULL) != SQLITE_OK) {
         fp_sql_close(ctx);
         return FP_ERR_IO;
     }
+    ctx->cached_rec_trig = 0;
+    ctx->pragma_dirty = 0;
     *out_ctx = ctx;
     return FP_OK;
 }
@@ -162,12 +211,33 @@ void fp_sql_close(fp_sql_ctx_t *ctx) {
     if (!ctx) return;
     if (ctx->stmt_get_prog) sqlite3_finalize(ctx->stmt_get_prog);
     if (ctx->stmt_set_prog) sqlite3_finalize(ctx->stmt_set_prog);
+    if (ctx->stmt_schema_ver) sqlite3_finalize(ctx->stmt_schema_ver);
+    if (ctx->stmt_temp_schema_ver) sqlite3_finalize(ctx->stmt_temp_schema_ver);
+    if (ctx->stmt_fk_check) sqlite3_finalize(ctx->stmt_fk_check);
+    if (ctx->stmt_deps) sqlite3_finalize(ctx->stmt_deps);
+    if (ctx->stmt_other_tables) sqlite3_finalize(ctx->stmt_other_tables);
+    if (ctx->stmt_ins_hist) sqlite3_finalize(ctx->stmt_ins_hist);
+    if (ctx->stmt_del_hist) sqlite3_finalize(ctx->stmt_del_hist);
+    if (ctx->stmt_get_hist) sqlite3_finalize(ctx->stmt_get_hist);
     if (ctx->db) sqlite3_close(ctx->db);
     free(ctx);
 }
 
+static void invalidate_schema_cache(fp_sql_ctx_t *ctx) {
+    for (size_t i = 0; i < SQL_SCHEMA_CACHE_CAP; i++) {
+        ctx->schema_cache[i].valid = 0;
+    }
+    ctx->schema_cache_next = 0;
+}
+
+static int begin_immediate(fp_sql_ctx_t *ctx) {
+    invalidate_schema_cache(ctx);
+    return sqlite3_exec(ctx->db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+}
+
 fp_err_t fp_sql_exec(fp_sql_ctx_t *ctx, const char *sql) {
     if (!ctx || !sql) return FP_ERR_INVALID;
+    invalidate_schema_cache(ctx);
     return sqlite3_exec(ctx->db, sql, NULL, NULL, NULL) == SQLITE_OK ? FP_OK : FP_ERR_IO;
 }
 
@@ -194,14 +264,28 @@ static fp_err_t query_pragma_int(sqlite3 *db, const char *pragma_sql, int *out_v
     return FP_OK;
 }
 
-static fp_err_t check_foreign_key_integrity(sqlite3 *db) {
-    if (!db) return FP_ERR_INVALID;
-    sqlite3_stmt *ps = NULL;
-    if (sqlite3_prepare_v2(db, "PRAGMA foreign_key_check;", -1, &ps, NULL) != SQLITE_OK) {
+static fp_err_t read_cached_pragma_i64(sqlite3_stmt *s, int64_t *out_val) {
+    sqlite3_reset(s);
+    int rc = sqlite3_step(s);
+    if (rc == SQLITE_ROW) {
+        *out_val = (int64_t)sqlite3_column_int64(s, 0);
+        sqlite3_reset(s);
+        return FP_OK;
+    }
+    sqlite3_reset(s);
+    return FP_ERR_IO;
+}
+
+static fp_err_t check_foreign_key_integrity_ctx(fp_sql_ctx_t *ctx) {
+    if (!ctx) return FP_ERR_INVALID;
+    if (!ctx->stmt_fk_check &&
+        sqlite3_prepare_v2(ctx->db, "PRAGMA foreign_key_check;", -1,
+                           &ctx->stmt_fk_check, NULL) != SQLITE_OK) {
         return FP_ERR_IO;
     }
-    int rc = sqlite3_step(ps);
-    sqlite3_finalize(ps);
+    sqlite3_reset(ctx->stmt_fk_check);
+    int rc = sqlite3_step(ctx->stmt_fk_check);
+    sqlite3_reset(ctx->stmt_fk_check);
     if (rc == SQLITE_ROW) return FP_ERR_INTEGRITY; /* At least one FK violation! */
     return (rc == SQLITE_DONE) ? FP_OK : FP_ERR_IO;
 }
@@ -231,28 +315,84 @@ static void blake3_update_ascii_lower(blake3_hasher *h, const char *s, size_t le
     }
 }
 
-static fp_err_t compute_table_schema_hash(sqlite3 *db, const char *table_name,
-                                          uint8_t out_hash[FP_DNA_LEN],
-                                          uint32_t *out_col_count,
-                                          uint32_t *out_trigger_count,
-                                          uint32_t *out_inbound_cascade) {
-    if (out_col_count) *out_col_count = 0;
-    if (out_trigger_count) *out_trigger_count = 0;
-    if (out_inbound_cascade) *out_inbound_cascade = 0;
-    if (!db || !table_name || !out_hash || !safe_ident(table_name)) return FP_ERR_INVALID;
+/* M10.2: Version-validated schema cache (`PRAGMA main/temp.schema_version` + live `sqlite3_db_config`
+ * PRAGMA profile). Produces 100% bit-identical `SF3/SQLSCHEMA` BLAKE3 hash and populates visible
+ * column/PK info + ordered PK names in ONE single `PRAGMA table_xinfo` pass! */
+static fp_err_t get_table_schema_cached(fp_sql_ctx_t *ctx, const char *table_name,
+                                        const sql_schema_cache_entry_t **out_entry) {
+    if (!ctx || !ctx->db || !table_name || !out_entry || !safe_ident(table_name)) return FP_ERR_INVALID;
+    *out_entry = NULL;
 
-    int fk_on = 0, rec_trig = 0, trusted_sch = 0;
-    fp_err_t perr = query_pragma_int(db, "PRAGMA foreign_keys;", &fk_on);
-    if (perr == FP_OK) perr = query_pragma_int(db, "PRAGMA recursive_triggers;", &rec_trig);
-    if (perr == FP_OK) perr = query_pragma_int(db, "PRAGMA trusted_schema;", &trusted_sch);
-    if (perr != FP_OK) return perr;
+    /* Opening TEMP during fp_sql_open makes the first BEGIN IMMEDIATE
+     * acquire a write transaction on TEMP even for main-only bundles. */
+    if (!ctx->stmt_temp_schema_ver &&
+        sqlite3_prepare_v2(ctx->db, "PRAGMA temp.schema_version;", -1,
+                           &ctx->stmt_temp_schema_ver, NULL) != SQLITE_OK) {
+        return FP_ERR_IO;
+    }
+
+    if (!ctx->stmt_schema_ver &&
+        sqlite3_prepare_v2(ctx->db, "PRAGMA main.schema_version;", -1,
+                           &ctx->stmt_schema_ver, NULL) != SQLITE_OK) {
+        return FP_ERR_IO;
+    }
+    int64_t main_ver = 0, temp_ver = 0;
+    fp_err_t verr = read_cached_pragma_i64(ctx->stmt_schema_ver, &main_ver);
+    if (verr != FP_OK) return verr;
+    verr = read_cached_pragma_i64(ctx->stmt_temp_schema_ver, &temp_ver);
+    if (verr != FP_OK) return verr;
+
+    int fk_on = 0, trusted_sch = 0, rec_trig = ctx->cached_rec_trig;
+    if (sqlite3_db_config(ctx->db, SQLITE_DBCONFIG_ENABLE_FKEY, -1, &fk_on) != SQLITE_OK) {
+        if (query_pragma_int(ctx->db, "PRAGMA foreign_keys;", &fk_on) != FP_OK) return FP_ERR_IO;
+    }
+#ifdef SQLITE_DBCONFIG_TRUSTED_SCHEMA
+    if (sqlite3_db_config(ctx->db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, -1, &trusted_sch) != SQLITE_OK) {
+        if (query_pragma_int(ctx->db, "PRAGMA trusted_schema;", &trusted_sch) != FP_OK) return FP_ERR_IO;
+    }
+#else
+    if (query_pragma_int(ctx->db, "PRAGMA trusted_schema;", &trusted_sch) != FP_OK) return FP_ERR_IO;
+#endif
+    if (ctx->pragma_dirty) {
+        if (query_pragma_int(ctx->db, "PRAGMA recursive_triggers;", &rec_trig) != FP_OK) return FP_ERR_IO;
+        ctx->cached_rec_trig = rec_trig ? 1 : 0;
+        ctx->pragma_dirty = 0;
+    }
+    fk_on = fk_on ? 1 : 0;
+    rec_trig = rec_trig ? 1 : 0;
+    trusted_sch = trusted_sch ? 1 : 0;
+
+    if (sqlite3_get_autocommit(ctx->db)) invalidate_schema_cache(ctx);
+    for (uint32_t i = 0; i < SQL_SCHEMA_CACHE_CAP; i++) {
+        const sql_schema_cache_entry_t *e = &ctx->schema_cache[i];
+        if (e->valid &&
+            e->main_schema_ver == main_ver &&
+            e->temp_schema_ver == temp_ver &&
+            e->fk_on == fk_on &&
+            e->rec_trig == rec_trig &&
+            e->trusted_sch == trusted_sch &&
+            sqlite3_stricmp(e->table_name, table_name) == 0) {
+            *out_entry = e;
+            return FP_OK;
+        }
+    }
+
+    sql_schema_cache_entry_t fresh;
+    memset(&fresh, 0, sizeof(fresh));
+    fresh.main_schema_ver = main_ver;
+    fresh.temp_schema_ver = temp_ver;
+    fresh.fk_on = fk_on;
+    fresh.rec_trig = rec_trig;
+    fresh.trusted_sch = trusted_sch;
+    fresh.pk_cols_ok = 1;
+    snprintf(fresh.table_name, sizeof(fresh.table_name), "%s", table_name);
 
     char pragma_sql[192];
     if (snprintf(pragma_sql, sizeof(pragma_sql), "PRAGMA table_xinfo(\"%s\");", table_name) >= (int)sizeof(pragma_sql)) {
         return FP_ERR_BOUNDS;
     }
     sqlite3_stmt *ps = NULL;
-    if (sqlite3_prepare_v2(db, pragma_sql, -1, &ps, NULL) != SQLITE_OK) return FP_ERR_IO;
+    if (sqlite3_prepare_v2(ctx->db, pragma_sql, -1, &ps, NULL) != SQLITE_OK) return FP_ERR_IO;
 
     static const uint8_t tag[14] = "SF3/SQLSCHEMA";
     blake3_hasher h;
@@ -262,11 +402,11 @@ static fp_err_t compute_table_schema_hash(sqlite3 *db, const char *table_name,
     uint8_t nul = 0;
     blake3_hasher_update(&h, &nul, 1);
 
-    /* A9-P0-02: Bind connection PRAGMA profile into schema hash */
-    uint8_t prof[3] = { fk_on ? 1u : 0u, rec_trig ? 1u : 0u, trusted_sch ? 1u : 0u };
+    uint8_t prof[3] = { (uint8_t)fk_on, (uint8_t)rec_trig, (uint8_t)trusted_sch };
     blake3_hasher_update(&h, prof, sizeof(prof));
 
     uint32_t col_count = 0;
+    int vis_cols = 0;
     int prc;
     while ((prc = sqlite3_step(ps)) == SQLITE_ROW) {
         uint8_t b4[4];
@@ -312,8 +452,26 @@ static fp_err_t compute_table_schema_hash(sqlite3 *db, const char *table_name,
         put_be32(b4, (uint32_t)pk);
         blake3_hasher_update(&h, b4, 4);
 
-        uint8_t hidden = (uint8_t)(sqlite3_column_int(ps, 6) & 0xFF);
+        int hidden_i = sqlite3_column_int(ps, 6);
+        uint8_t hidden = (uint8_t)(hidden_i & 0xFF);
         blake3_hasher_update(&h, &hidden, 1);
+
+        /* Record non-hidden column PK mask (matches PRAGMA table_info semantics!) */
+        if (hidden_i == 0) {
+            if (vis_cols < (int)sizeof(fresh.visible_pk)) {
+                fresh.visible_pk[vis_cols] = (pk > 0) ? 1u : 0u;
+            }
+            vis_cols++;
+        }
+        /* Record ordered PK column names for fp_sql_state_digest (eliminates 2nd PRAGMA table_xinfo!) */
+        if (pk > 0) {
+            if (pk > 64 || !safe_ident(cname) || (size_t)cname_len >= sizeof(fresh.pk_cols[0])) {
+                fresh.pk_cols_ok = 0;
+            } else {
+                memcpy(fresh.pk_cols[pk - 1], cname, (size_t)cname_len + 1u);
+                if (pk > fresh.max_pk) fresh.max_pk = pk;
+            }
+        }
         col_count++;
     }
     sqlite3_finalize(ps);
@@ -324,55 +482,50 @@ static fp_err_t compute_table_schema_hash(sqlite3 *db, const char *table_name,
     put_be32(cb, col_count);
     blake3_hasher_update(&h, cb, 4);
 
-    /* Bind exact table DDL from sqlite_master (captures COLLATE, CHECK, UNIQUE, FK, STRICT, WITHOUT ROWID) */
-    sqlite3_stmt *ms = NULL;
-    if (sqlite3_prepare_v2(db,
-            "SELECT COALESCE(sql,'') FROM sqlite_master WHERE type='table' AND lower(name)=lower(?);",
-            -1, &ms, NULL) != SQLITE_OK) {
+    if (!ctx->stmt_deps &&
+        sqlite3_prepare_v2(ctx->db,
+                           "SELECT CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END AS kind,"
+                           " lower(name) AS n, sql FROM sqlite_master"
+                           " WHERE (type='table' AND name=?1 COLLATE NOCASE)"
+                           " OR (type IN ('index','trigger') AND tbl_name=?1 COLLATE NOCASE)"
+                           " UNION ALL SELECT 2, lower(name), sql FROM sqlite_temp_master"
+                           " WHERE type='trigger' AND tbl_name=?1 COLLATE NOCASE"
+                           " ORDER BY kind, n COLLATE BINARY;",
+                           -1, &ctx->stmt_deps, NULL) != SQLITE_OK) {
         return FP_ERR_IO;
     }
-    sqlite3_bind_text(ms, 1, table_name, -1, SQLITE_TRANSIENT);
-    int mrc = sqlite3_step(ms);
-    if (mrc != SQLITE_ROW) {
-        sqlite3_finalize(ms);
-        return (mrc == SQLITE_DONE) ? FP_ERR_INTEGRITY : FP_ERR_IO;
+    /* The table DDL precedes its indexes and triggers in the SFCS hash. */
+    sqlite3_stmt *ds = ctx->stmt_deps;
+    sqlite3_reset(ds);
+    if (sqlite3_bind_text(ds, 1, table_name, -1, SQLITE_TRANSIENT) != SQLITE_OK) {
+        return FP_ERR_IO;
     }
-    const void *ddl = sqlite3_column_blob(ms, 0);
-    int ddl_len = sqlite3_column_bytes(ms, 0);
+    int mrc = sqlite3_step(ds);
+    if (mrc != SQLITE_ROW || sqlite3_column_int(ds, 0) != 0) {
+        sqlite3_reset(ds);
+        return (mrc == SQLITE_DONE || mrc == SQLITE_ROW) ? FP_ERR_INTEGRITY : FP_ERR_IO;
+    }
+    const void *ddl = sqlite3_column_blob(ds, 2);
+    int ddl_len = sqlite3_column_bytes(ds, 2);
     put_be32(cb, (uint32_t)(ddl_len > 0 ? ddl_len : 0));
     blake3_hasher_update(&h, cb, 4);
     if (ddl && ddl_len > 0) blake3_hasher_update(&h, ddl, (size_t)ddl_len);
-    sqlite3_finalize(ms);
 
-    /* Bind all dependent indexes and triggers (both persistent sqlite_master and TEMP triggers!) */
-    sqlite3_stmt *ds = NULL;
-    if (sqlite3_prepare_v2(db,
-            "SELECT t, n, q FROM ("
-            "  SELECT type AS t, lower(name) AS n, COALESCE(sql,'') AS q FROM sqlite_master "
-            "  WHERE lower(tbl_name)=lower(?) AND type IN ('index','trigger') "
-            "  UNION ALL "
-            "  SELECT type AS t, lower(name) AS n, COALESCE(sql,'') AS q FROM sqlite_temp_master "
-            "  WHERE lower(tbl_name)=lower(?) AND type='trigger'"
-            ") ORDER BY t COLLATE BINARY, n COLLATE BINARY;",
-            -1, &ds, NULL) != SQLITE_OK) {
-        return FP_ERR_IO;
-    }
-    sqlite3_bind_text(ds, 1, table_name, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(ds, 2, table_name, -1, SQLITE_TRANSIENT);
     uint32_t dep_count = 0, trig_count = 0;
     int drc;
     while ((drc = sqlite3_step(ds)) == SQLITE_ROW) {
-        const char *dt = (const char *)sqlite3_column_text(ds, 0);
-        int dt_len = dt ? sqlite3_column_bytes(ds, 0) : 0;
+        int is_trigger = sqlite3_column_int(ds, 0) == 2;
+        const char *dt = is_trigger ? "trigger" : "index";
+        uint32_t dt_len = is_trigger ? 7u : 5u;
         const char *dn = (const char *)sqlite3_column_text(ds, 1);
         int dn_len = dn ? sqlite3_column_bytes(ds, 1) : 0;
         const void *dq = sqlite3_column_blob(ds, 2);
         int dq_len = sqlite3_column_bytes(ds, 2);
-        if (dt && strcmp(dt, "trigger") == 0) trig_count++;
+        if (is_trigger) trig_count++;
 
-        put_be32(cb, (uint32_t)(dt_len > 0 ? dt_len : 0));
+        put_be32(cb, dt_len);
         blake3_hasher_update(&h, cb, 4);
-        if (dt && dt_len > 0) blake3_hasher_update(&h, dt, (size_t)dt_len);
+        blake3_hasher_update(&h, dt, dt_len);
 
         put_be32(cb, (uint32_t)(dn_len > 0 ? dn_len : 0));
         blake3_hasher_update(&h, cb, 4);
@@ -383,21 +536,21 @@ static fp_err_t compute_table_schema_hash(sqlite3 *db, const char *table_name,
         if (dq && dq_len > 0) blake3_hasher_update(&h, dq, (size_t)dq_len);
         dep_count++;
     }
-    sqlite3_finalize(ds);
+    sqlite3_reset(ds);
     if (drc != SQLITE_DONE) return FP_ERR_IO;
 
-    /* A9-P0-02: Inspect inbound foreign-key dependencies from OTHER tables referencing `table_name`!
-     * Any inbound ON DELETE/UPDATE CASCADE, SET NULL, or SET DEFAULT would mutate an unattached table
-     * outside the single-table changeset and is counted in `inbound_cascade` + bound into schema_hash! */
-    uint32_t inbound_fk_cnt = 0, inbound_cascade = 0;
-    sqlite3_stmt *ts = NULL;
-    if (sqlite3_prepare_v2(db,
-            "SELECT name FROM sqlite_master WHERE type='table' AND lower(name)!=lower(?) "
-            "AND lower(name) NOT LIKE '_fp_%' AND lower(name) NOT LIKE 'sqlite_%' "
-            "ORDER BY lower(name) COLLATE BINARY;",
-            -1, &ts, NULL) != SQLITE_OK) {
+    if (!ctx->stmt_other_tables &&
+        sqlite3_prepare_v2(ctx->db,
+                           "SELECT name FROM sqlite_master WHERE type='table' AND name!=? COLLATE NOCASE "
+                           "AND name NOT LIKE '_fp_%' AND name NOT LIKE 'sqlite_%' "
+                           "ORDER BY lower(name) COLLATE BINARY;",
+                           -1, &ctx->stmt_other_tables, NULL) != SQLITE_OK) {
         return FP_ERR_IO;
     }
+    /* Inspect inbound foreign keys in the order used by the SFCS hash. */
+    uint32_t inbound_fk_cnt = 0, inbound_cascade = 0;
+    sqlite3_stmt *ts = ctx->stmt_other_tables;
+    sqlite3_reset(ts);
     sqlite3_bind_text(ts, 1, table_name, -1, SQLITE_TRANSIENT);
     int trc;
     while ((trc = sqlite3_step(ts)) == SQLITE_ROW) {
@@ -405,12 +558,12 @@ static fp_err_t compute_table_schema_hash(sqlite3 *db, const char *table_name,
         if (!other || !safe_ident(other)) continue;
         char fk_sql[192];
         if (snprintf(fk_sql, sizeof(fk_sql), "PRAGMA foreign_key_list(\"%s\");", other) >= (int)sizeof(fk_sql)) {
-            sqlite3_finalize(ts);
+            sqlite3_reset(ts);
             return FP_ERR_BOUNDS;
         }
         sqlite3_stmt *fks = NULL;
-        if (sqlite3_prepare_v2(db, fk_sql, -1, &fks, NULL) != SQLITE_OK) {
-            sqlite3_finalize(ts);
+        if (sqlite3_prepare_v2(ctx->db, fk_sql, -1, &fks, NULL) != SQLITE_OK) {
+            sqlite3_reset(ts);
             return FP_ERR_IO;
         }
         int fkrc;
@@ -442,11 +595,11 @@ static fp_err_t compute_table_schema_hash(sqlite3 *db, const char *table_name,
         }
         sqlite3_finalize(fks);
         if (fkrc != SQLITE_DONE) {
-            sqlite3_finalize(ts);
+            sqlite3_reset(ts);
             return FP_ERR_IO;
         }
     }
-    sqlite3_finalize(ts);
+    sqlite3_reset(ts);
     if (trc != SQLITE_DONE) return FP_ERR_IO;
 
     put_be32(cb, dep_count);
@@ -458,33 +611,51 @@ static fp_err_t compute_table_schema_hash(sqlite3 *db, const char *table_name,
     put_be32(cb, inbound_cascade);
     blake3_hasher_update(&h, cb, 4);
 
-    blake3_hasher_finalize(&h, out_hash, FP_DNA_LEN);
-    if (out_col_count) *out_col_count = col_count;
-    if (out_trigger_count) *out_trigger_count = trig_count;
-    if (out_inbound_cascade) *out_inbound_cascade = inbound_cascade;
+    blake3_hasher_finalize(&h, fresh.schema_hash, FP_DNA_LEN);
+    fresh.col_count = col_count;
+    fresh.visible_cols = vis_cols;
+    fresh.trig_count = trig_count;
+    fresh.inbound_cascade = inbound_cascade;
+    fresh.valid = 1;
+
+    uint32_t slot = SQL_SCHEMA_CACHE_CAP;
+    for (uint32_t i = 0; i < SQL_SCHEMA_CACHE_CAP; i++) {
+        if (!ctx->schema_cache[i].valid ||
+            sqlite3_stricmp(ctx->schema_cache[i].table_name, table_name) == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == SQL_SCHEMA_CACHE_CAP) {
+        slot = ctx->schema_cache_next % SQL_SCHEMA_CACHE_CAP;
+        ctx->schema_cache_next++;
+    }
+    ctx->schema_cache[slot] = fresh;
+    *out_entry = &ctx->schema_cache[slot];
     return FP_OK;
 }
 
-static fp_err_t unwrap_changeset_blob(sqlite3 *db, const uint8_t *blob, size_t blob_len,
+static fp_err_t unwrap_changeset_blob(fp_sql_ctx_t *sql_ctx, const uint8_t *blob, size_t blob_len,
                                       const char *table_name, int allow_legacy_raw,
-                                      const uint8_t **out_raw, size_t *out_raw_len) {
+                                      const uint8_t **out_raw, size_t *out_raw_len,
+                                      const sql_schema_cache_entry_t **out_schema) {
+    if (out_schema) *out_schema = NULL;
     if (!blob || blob_len == 0 || !out_raw || !out_raw_len) return FP_ERR_INVALID;
     if (blob_len >= SFCS2_MAGIC_LEN && memcmp(blob, SFCS2_MAGIC, SFCS2_MAGIC_LEN) == 0) {
         if (blob_len < SFCS2_HDR_LEN) return FP_ERR_INTEGRITY;
         if (blob[5] != 0u) return FP_ERR_INTEGRITY; /* unsupported flags */
         uint32_t raw_len = get_be32(blob + 38);
         if ((size_t)raw_len != blob_len - SFCS2_HDR_LEN) return FP_ERR_INTEGRITY;
-        if (db != NULL) {
-            uint8_t actual_hash[FP_DNA_LEN];
-            uint32_t trig_cnt = 0, inbound_cascade = 0;
-            fp_err_t serr = compute_table_schema_hash(db, table_name, actual_hash,
-                                                      NULL, &trig_cnt, &inbound_cascade);
+        if (sql_ctx != NULL) {
+            const sql_schema_cache_entry_t *sc = NULL;
+            fp_err_t serr = get_table_schema_cached(sql_ctx, table_name, &sc);
             if (serr != FP_OK) return serr;
             /* A8-P0-01 + A9-P0-02: Deterministic profile rejects triggers & unattached inbound FK cascades! */
-            if (trig_cnt > 0u || inbound_cascade > 0u) return FP_ERR_POLICY;
-            if (memcmp(actual_hash, blob + 6, FP_DNA_LEN) != 0) {
+            if (sc->trig_count > 0u || sc->inbound_cascade > 0u) return FP_ERR_POLICY;
+            if (memcmp(sc->schema_hash, blob + 6, FP_DNA_LEN) != 0) {
                 return FP_ERR_INTEGRITY;
             }
+            if (out_schema) *out_schema = sc;
         }
         *out_raw = blob + SFCS2_HDR_LEN;
         *out_raw_len = (size_t)raw_len;
@@ -499,13 +670,12 @@ static fp_err_t unwrap_changeset_blob(sqlite3 *db, const uint8_t *blob, size_t b
     if (!allow_legacy_raw) {
         return FP_ERR_POLICY;
     }
-    if (db != NULL) {
-        uint8_t dummy_hash[FP_DNA_LEN];
-        uint32_t trig_cnt = 0, inbound_cascade = 0;
-        fp_err_t serr = compute_table_schema_hash(db, table_name, dummy_hash,
-                                                  NULL, &trig_cnt, &inbound_cascade);
+    if (sql_ctx != NULL) {
+        const sql_schema_cache_entry_t *sc = NULL;
+        fp_err_t serr = get_table_schema_cached(sql_ctx, table_name, &sc);
         if (serr != FP_OK) return serr;
-        if (trig_cnt > 0u || inbound_cascade > 0u) return FP_ERR_POLICY;
+        if (sc->trig_count > 0u || sc->inbound_cascade > 0u) return FP_ERR_POLICY;
+        if (out_schema) *out_schema = sc;
     }
     *out_raw = blob;
     *out_raw_len = blob_len;
@@ -518,8 +688,15 @@ static fp_err_t unwrap_changeset_blob(sqlite3 *db, const uint8_t *blob, size_t b
  * DDL (CREATE/DROP/ALTER), triggers, VACUUM, REINDEX. */
 static int capture_authorizer(void *user_data, int action, const char *arg1, const char *arg2,
                               const char *db_name, const char *trigger_name) {
-    const char *allowed = (const char *)user_data;
-    (void)arg2;
+    fp_sql_ctx_t *ctx = user_data;
+    const char *allowed = ctx->capture_table;
+    if (!allowed) {
+        if (action == SQLITE_PRAGMA && arg1 && arg2 &&
+            sqlite3_stricmp(arg1, "recursive_triggers") == 0) {
+            ctx->pragma_dirty = 1;
+        }
+        return SQLITE_OK;
+    }
     if (trigger_name != NULL) return SQLITE_DENY;
     if (action == SQLITE_SELECT || action == SQLITE_FUNCTION) return SQLITE_OK;
     if (action == SQLITE_READ) {
@@ -554,33 +731,32 @@ fp_err_t fp_sql_capture_changeset(fp_sql_ctx_t *ctx, const char *table_name,
     size_t total_len = 0;
     fp_err_t err = FP_OK;
 
-    if (sqlite3_exec(ctx->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+    if (begin_immediate(ctx) != SQLITE_OK) {
         return FP_ERR_IO;
     }
 
     uint8_t pre_hash[FP_DNA_LEN], post_hash[FP_DNA_LEN];
-    uint32_t pre_trig = 0, post_trig = 0, pre_casc = 0, post_casc = 0;
-    err = compute_table_schema_hash(ctx->db, table_name, pre_hash, NULL, &pre_trig, &pre_casc);
-    if (err == FP_OK && (pre_trig > 0u || pre_casc > 0u)) err = FP_ERR_POLICY;
+    const sql_schema_cache_entry_t *pre_sc = NULL;
+    err = get_table_schema_cached(ctx, table_name, &pre_sc);
+    if (err == FP_OK) {
+        memcpy(pre_hash, pre_sc->schema_hash, FP_DNA_LEN);
+        if (pre_sc->trig_count > 0u || pre_sc->inbound_cascade > 0u) err = FP_ERR_POLICY;
+    }
 
     sqlite3_int64 ch_before = sqlite3_total_changes64(ctx->db);
     if (err == FP_OK) {
         int rc = sqlite3session_create(ctx->db, "main", &sess);
         if (rc == SQLITE_OK) rc = sqlite3session_attach(sess, table_name);
         if (rc == SQLITE_OK) {
-            /* A9-P0-01: Prepare EACH SQL statement under `capture_authorizer`, then clear
-             * authorizer before `sqlite3_step()` so `sqlite3session`'s internal preupdate
-             * schema lookup (`PRAGMA table_info`) succeeds while EVERY user statement is
-             * strictly confined to `table_name`! */
+            /* Install the policy for compilation without expiring unrelated
+             * prepared statements. The legacy prepare API fails on schema
+             * changes instead of recompiling while the session hooks run. */
             const char *tail = sql;
             while (tail && *tail && err == FP_OK) {
                 sqlite3_stmt *stmt = NULL;
-                if (sqlite3_set_authorizer(ctx->db, capture_authorizer, (void *)table_name) != SQLITE_OK) {
-                    err = FP_ERR_IO;
-                    break;
-                }
-                int prc = sqlite3_prepare_v2(ctx->db, tail, -1, &stmt, &tail);
-                (void)sqlite3_set_authorizer(ctx->db, NULL, NULL);
+                ctx->capture_table = table_name;
+                int prc = sqlite3_prepare(ctx->db, tail, -1, &stmt, &tail);
+                ctx->capture_table = NULL;
                 if (prc == SQLITE_AUTH) { err = FP_ERR_POLICY; break; }
                 if (prc != SQLITE_OK) { err = FP_ERR_IO; break; }
                 if (!stmt) continue;
@@ -610,12 +786,16 @@ fp_err_t fp_sql_capture_changeset(fp_sql_ctx_t *ctx, const char *table_name,
     }
 
     if (err == FP_OK) {
-        err = compute_table_schema_hash(ctx->db, table_name, post_hash, NULL, &post_trig, &post_casc);
-        if (err == FP_OK && (post_trig > 0u || post_casc > 0u)) err = FP_ERR_POLICY;
-        if (err == FP_OK && memcmp(pre_hash, post_hash, FP_DNA_LEN) != 0) err = FP_ERR_POLICY;
+        const sql_schema_cache_entry_t *post_sc = NULL;
+        err = get_table_schema_cached(ctx, table_name, &post_sc);
+        if (err == FP_OK) {
+            memcpy(post_hash, post_sc->schema_hash, FP_DNA_LEN);
+            if (post_sc->trig_count > 0u || post_sc->inbound_cascade > 0u) err = FP_ERR_POLICY;
+            if (err == FP_OK && memcmp(pre_hash, post_hash, FP_DNA_LEN) != 0) err = FP_ERR_POLICY;
+        }
     }
     if (err == FP_OK) {
-        err = check_foreign_key_integrity(ctx->db);
+        err = check_foreign_key_integrity_ctx(ctx);
     }
     if (err == FP_OK && raw_sz == 0) {
         err = FP_ERR_INVALID;
@@ -678,56 +858,23 @@ fp_err_t fp_sql_state_digest(fp_sql_ctx_t *ctx, const char *table_name, fp_dna_t
     /* A9-P1-06: Take a single read-consistent snapshot if not already inside a transaction! */
     int started_sp = 0;
     if (sqlite3_get_autocommit(ctx->db)) {
+        invalidate_schema_cache(ctx);
         if (sqlite3_exec(ctx->db, "BEGIN DEFERRED", NULL, NULL, NULL) != SQLITE_OK) return FP_ERR_IO;
         started_sp = 1;
     }
 
-    uint8_t schema_hash[FP_DNA_LEN];
-    uint32_t schema_cols = 0;
-    fp_err_t serr = compute_table_schema_hash(ctx->db, table_name, schema_hash, &schema_cols, NULL, NULL);
+    const sql_schema_cache_entry_t *sc = NULL;
+    fp_err_t serr = get_table_schema_cached(ctx, table_name, &sc);
     if (serr != FP_OK) {
         if (started_sp) (void)sqlite3_exec(ctx->db, "ROLLBACK", NULL, NULL, NULL);
         return serr;
     }
-
-    char pk_cols[64][65];
-    memset(pk_cols, 0, sizeof(pk_cols));
-    int max_pk = 0;
-    {
-        char pinfo[192];
-        if (snprintf(pinfo, sizeof(pinfo), "PRAGMA table_xinfo(\"%s\");", table_name) >= (int)sizeof(pinfo)) {
-            if (started_sp) (void)sqlite3_exec(ctx->db, "ROLLBACK", NULL, NULL, NULL);
-            return FP_ERR_BOUNDS;
-        }
-        sqlite3_stmt *ps = NULL;
-        if (sqlite3_prepare_v2(ctx->db, pinfo, -1, &ps, NULL) != SQLITE_OK) {
-            if (started_sp) (void)sqlite3_exec(ctx->db, "ROLLBACK", NULL, NULL, NULL);
-            return FP_ERR_IO;
-        }
-        int prc;
-        while ((prc = sqlite3_step(ps)) == SQLITE_ROW) {
-            int pk = sqlite3_column_int(ps, 5);
-            if (pk <= 0) continue;
-            if (pk > 64) {
-                sqlite3_finalize(ps);
-                if (started_sp) (void)sqlite3_exec(ctx->db, "ROLLBACK", NULL, NULL, NULL);
-                return FP_ERR_BOUNDS;
-            }
-            const char *cname = (const char *)sqlite3_column_text(ps, 1);
-            if (!cname || !safe_ident(cname) || strlen(cname) >= sizeof(pk_cols[0])) {
-                sqlite3_finalize(ps);
-                if (started_sp) (void)sqlite3_exec(ctx->db, "ROLLBACK", NULL, NULL, NULL);
-                return FP_ERR_POLICY;
-            }
-            snprintf(pk_cols[pk - 1], sizeof(pk_cols[0]), "%s", cname);
-            if (pk > max_pk) max_pk = pk;
-        }
-        sqlite3_finalize(ps);
-        if (prc != SQLITE_DONE) {
-            if (started_sp) (void)sqlite3_exec(ctx->db, "ROLLBACK", NULL, NULL, NULL);
-            return FP_ERR_IO;
-        }
+    if (!sc->pk_cols_ok) {
+        if (started_sp) (void)sqlite3_exec(ctx->db, "ROLLBACK", NULL, NULL, NULL);
+        return FP_ERR_POLICY;
     }
+    uint8_t schema_hash[FP_DNA_LEN];
+    memcpy(schema_hash, sc->schema_hash, FP_DNA_LEN);
 
     char query[6144];
     int qpos = snprintf(query, sizeof(query), "SELECT * FROM \"%s\" ORDER BY ", table_name);
@@ -736,13 +883,13 @@ fp_err_t fp_sql_state_digest(fp_sql_ctx_t *ctx, const char *table_name, fp_dna_t
         return FP_ERR_BOUNDS;
     }
     int added_pk = 0;
-    for (int i = 0; i < max_pk; i++) {
-        if (!pk_cols[i][0]) {
+    for (int i = 0; i < sc->max_pk; i++) {
+        if (!sc->pk_cols[i][0]) {
             if (started_sp) (void)sqlite3_exec(ctx->db, "ROLLBACK", NULL, NULL, NULL);
             return FP_ERR_INTEGRITY;
         }
         int w = snprintf(query + qpos, sizeof(query) - (size_t)qpos, "%s\"%s\" COLLATE BINARY",
-                         added_pk ? ", " : "", pk_cols[i]);
+                         added_pk ? ", " : "", sc->pk_cols[i]);
         if (w <= 0 || (size_t)(qpos + w) >= sizeof(query)) {
             if (started_sp) (void)sqlite3_exec(ctx->db, "ROLLBACK", NULL, NULL, NULL);
             return FP_ERR_BOUNDS;
@@ -764,7 +911,7 @@ fp_err_t fp_sql_state_digest(fp_sql_ctx_t *ctx, const char *table_name, fp_dna_t
         return FP_ERR_IO;
     }
 
-    /* A9-P0-03: Explicit domain version FP2/SQLSTATE matching SF2/SQLSCHEMA */
+    /* A9-P0-03: Explicit domain version FP2/SQLSTATE matching SF3/SQLSCHEMA */
     static const uint8_t tag[13] = "FP2/SQLSTATE";
     blake3_hasher h;
     blake3_hasher_init(&h);
@@ -776,7 +923,6 @@ fp_err_t fp_sql_state_digest(fp_sql_ctx_t *ctx, const char *table_name, fp_dna_t
     uint8_t col_be[4];
     put_be32(col_be, (uint32_t)(cols >= 0 ? cols : 0));
     blake3_hasher_update(&h, col_be, 4);
-    (void)schema_cols;
 
     int rc;
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
@@ -950,39 +1096,45 @@ static fp_err_t sync_dir_path(const char *dir) {
     return rc == 0 ? FP_OK : FP_ERR_IO;
 }
 
-/* Hardened openat() component-by-component directory traversal (immune to intermediate symlinks / TOCTOU). */
+/* Resolve the parent without following intermediate symlinks. The returned
+ * descriptor is borrowed when the parent is stage_root_fd. */
 static fp_err_t open_stage_parent_dirfd(int stage_root_fd, const char *rel_path,
                                         int *out_parent_fd, char out_base[FP_BUNDLE_MAX_PATH]) {
     if (!safe_rel_path(rel_path)) return FP_ERR_POLICY;
-    int cur = dup(stage_root_fd);
-    if (cur < 0) return FP_ERR_IO;
+    int cur = stage_root_fd;
 
     const char *p = rel_path;
     for (;;) {
         const char *slash = strchr(p, '/');
         if (!slash) {
             size_t blen = strlen(p);
-            if (blen == 0 || blen >= FP_BUNDLE_MAX_PATH) { close(cur); return FP_ERR_BOUNDS; }
+            if (blen == 0 || blen >= FP_BUNDLE_MAX_PATH) {
+                if (cur != stage_root_fd) close(cur);
+                return FP_ERR_BOUNDS;
+            }
             memcpy(out_base, p, blen + 1u);
             *out_parent_fd = cur;
             return FP_OK;
         }
         size_t clen = (size_t)(slash - p);
-        if (clen == 0 || clen >= FP_BUNDLE_MAX_PATH) { close(cur); return FP_ERR_BOUNDS; }
+        if (clen == 0 || clen >= FP_BUNDLE_MAX_PATH) {
+            if (cur != stage_root_fd) close(cur);
+            return FP_ERR_BOUNDS;
+        }
         char comp[FP_BUNDLE_MAX_PATH];
         memcpy(comp, p, clen);
         comp[clen] = '\0';
         if (mkdirat(cur, comp, 0755) != 0 && errno != EEXIST) {
-            close(cur);
+            if (cur != stage_root_fd) close(cur);
             return FP_ERR_IO;
         }
         int next = openat(cur, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
         if (next < 0) {
-            close(cur);
+            if (cur != stage_root_fd) close(cur);
             return FP_ERR_POLICY;
         }
         (void)fsync(cur);
-        close(cur);
+        if (cur != stage_root_fd) close(cur);
         cur = next;
         p = slash + 1;
     }
@@ -997,36 +1149,70 @@ static fp_err_t write_staged_bytes_at(int stage_root_fd, const char *rel_path, u
 
     int fd = openat(pfd, base, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
                     (mode_t)(mode ? (mode & 0777u) : 0644u));
-    if (fd < 0) { close(pfd); return FP_ERR_IO; }
+    if (fd < 0) {
+        if (pfd != stage_root_fd) close(pfd);
+        return FP_ERR_IO;
+    }
     size_t pos = 0;
     while (pos < len) {
         ssize_t wr = write(fd, data + pos, len - pos);
         if (wr < 0) {
             if (errno == EINTR) continue;
-            close(fd); (void)unlinkat(pfd, base, 0); close(pfd);
+            close(fd);
+            (void)unlinkat(pfd, base, 0);
+            if (pfd != stage_root_fd) close(pfd);
             return FP_ERR_IO;
         }
         pos += (size_t)wr;
     }
     int sync_ok = (fsync(fd) == 0);
     close(fd);
-    if (!sync_ok) { (void)unlinkat(pfd, base, 0); close(pfd); return FP_ERR_IO; }
+    if (!sync_ok) {
+        (void)unlinkat(pfd, base, 0);
+        if (pfd != stage_root_fd) close(pfd);
+        return FP_ERR_IO;
+    }
     sync_ok = (fsync(pfd) == 0);
-    close(pfd);
+    if (pfd != stage_root_fd) close(pfd);
     return sync_ok ? FP_OK : FP_ERR_IO;
+}
+
+/* Read one small CAS object and verify the exact contents before staging. */
+static fp_err_t stage_small_object(int stage_root_fd, int source_fd,
+                                   const fp_bundle_entry_t *entry) {
+    uint8_t bytes[BUNDLE_SMALL_FILE_MAX + 1u];
+    size_t length = 0;
+    size_t limit = (size_t)entry->size + 1u;
+    while (length < limit) {
+        ssize_t count = read(source_fd, bytes + length, limit - length);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) return FP_ERR_IO;
+        if (count == 0) break;
+        length += (size_t)count;
+    }
+    fp_dna_t actual;
+    if (length != entry->size || fp_dna_compute(bytes, length, &actual) != FP_OK ||
+        !fp_dna_equal(&actual, &entry->dna)) {
+        return FP_ERR_INTEGRITY;
+    }
+    return write_staged_bytes_at(stage_root_fd, entry->path, entry->mode, bytes, length);
 }
 
 /* O(1)-RAM multi-GB streaming staging: reads directly from CAS object fd in 64 KiB chunks,
  * computes BLAKE3 Content DNA inline, writes via openat(O_NOFOLLOW), and fails closed on bit-rot. */
 static fp_err_t stream_stage_object_at(int stage_root_fd, const char *store_dir,
                                        const fp_bundle_entry_t *e) {
-    char obj_path[PATH_MAX];
     uint64_t obj_sz = 0;
-    int sfd = fp_store_open_object_fd(store_dir, &e->dna, obj_path, sizeof(obj_path), &obj_sz);
+    int sfd = fp_store_open_object_fd(store_dir, &e->dna, NULL, 0, &obj_sz);
     if (sfd < 0) return FP_ERR_NOT_FOUND;
     if (obj_sz != e->size) {
         close(sfd);
         return FP_ERR_INTEGRITY;
+    }
+    if (obj_sz <= BUNDLE_SMALL_FILE_MAX) {
+        fp_err_t err = stage_small_object(stage_root_fd, sfd, e);
+        close(sfd);
+        return err;
     }
 
     int pfd = -1;
@@ -1036,11 +1222,18 @@ static fp_err_t stream_stage_object_at(int stage_root_fd, const char *store_dir,
 
     int dfd = openat(pfd, base, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
                      (mode_t)(e->mode ? (e->mode & 0777u) : 0644u));
-    if (dfd < 0) { close(sfd); close(pfd); return FP_ERR_IO; }
+    if (dfd < 0) {
+        close(sfd);
+        if (pfd != stage_root_fd) close(pfd);
+        return FP_ERR_IO;
+    }
 
     uint8_t *buf = malloc(BUNDLE_STREAM_BUF);
     if (!buf) {
-        close(sfd); close(dfd); (void)unlinkat(pfd, base, 0); close(pfd);
+        close(sfd);
+        close(dfd);
+        (void)unlinkat(pfd, base, 0);
+        if (pfd != stage_root_fd) close(pfd);
         return FP_ERR_NOMEM;
     }
 
@@ -1086,12 +1279,12 @@ static fp_err_t stream_stage_object_at(int stage_root_fd, const char *store_dir,
     close(dfd);
     if (err != FP_OK) {
         (void)unlinkat(pfd, base, 0);
-        close(pfd);
+        if (pfd != stage_root_fd) close(pfd);
         return err;
     }
-    if (fsync(pfd) != 0) { close(pfd); return FP_ERR_IO; }
-    close(pfd);
-    return FP_OK;
+    int sync_ok = fsync(pfd) == 0;
+    if (pfd != stage_root_fd) close(pfd);
+    return sync_ok ? FP_OK : FP_ERR_IO;
 }
 
 static int is_valid_hex64(const char *s) {
@@ -1127,10 +1320,9 @@ static void release_denyset_lock(int fd) {
  * fp_bundle_apply, fp_bundle_apply_chain, fp_bundle_rollback) MUST check this gate!
  * Distinguishes FP_DENY_ALLOWED (0), FP_DENY_REVOKED (1), and FP_DENY_ERROR (-1) so I/O or
  * corruption fails closed WITHOUT misclassifying healthy DNAs as revoked! */
-fp_deny_status_t fp_denyset_check(const char *store_dir, const fp_dna_t *dna) {
-    if (!store_dir || !store_dir[0] || !dna) return FP_DENY_ERROR;
-    char path[PATH_MAX], hex[65];
-    fp_hex_encode(dna->bytes, FP_DNA_LEN, hex);
+static fp_deny_status_t denyset_check_hex(const char *store_dir, const char hex[65]) {
+    if (!store_dir || !store_dir[0]) return FP_DENY_ERROR;
+    char path[PATH_MAX];
     if (snprintf(path, sizeof(path), "%s/.revoked_dnas", store_dir) >= (int)sizeof(path)) {
         return FP_DENY_ERROR;
     }
@@ -1138,35 +1330,52 @@ fp_deny_status_t fp_denyset_check(const char *store_dir, const fp_dna_t *dna) {
     if (fd < 0) {
         return (errno == ENOENT) ? FP_DENY_ALLOWED : FP_DENY_ERROR;
     }
-    FILE *f = fdopen(fd, "r");
-    if (!f) {
-        close(fd);
-        return FP_DENY_ERROR;
-    }
-    char line[128];
-    int found = 0;
-    int corrupt = 0;
-    while (fgets(line, sizeof(line), f)) {
-        size_t l = strlen(line);
-        if (l == sizeof(line) - 1u && line[l - 1u] != '\n' && !feof(f)) {
+    /* M10.5: Zero-malloc stack-buffered scan (eliminates fdopen/FILE* heap overhead) */
+    char rbuf[4096], line[128];
+    size_t llen = 0;
+    int found = 0, corrupt = 0;
+    for (;;) {
+        ssize_t n = read(fd, rbuf, sizeof(rbuf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
             corrupt = 1;
             break;
         }
-        while (l > 0 && (line[l - 1u] == '\n' || line[l - 1u] == '\r')) line[--l] = '\0';
-        if (l == 0) continue;
-        if (!is_valid_hex64(line)) {
-            corrupt = 1;
-            break;
+        if (n == 0) break;
+        for (ssize_t i = 0; i < n; i++) {
+            char c = rbuf[i];
+            if (c == '\n') {
+                while (llen > 0u && line[llen - 1u] == '\r') llen--;
+                if (llen > 0u) {
+                    line[llen] = '\0';
+                    if (llen != 64u || !is_valid_hex64(line)) { corrupt = 1; break; }
+                    if (memcmp(line, hex, 64u) == 0) found = 1;
+                    llen = 0u;
+                }
+            } else {
+                if (llen + 1u >= sizeof(line)) { corrupt = 1; break; }
+                line[llen++] = c;
+            }
         }
-        if (strcmp(line, hex) == 0) {
-            found = 1;
-        }
+        if (corrupt) break;
     }
-    if (ferror(f)) corrupt = 1;
-    fclose(f);
+    close(fd);
+    while (llen > 0u && line[llen - 1u] == '\r') llen--;
+    if (!corrupt && llen > 0u) {
+        line[llen] = '\0';
+        if (llen != 64u || !is_valid_hex64(line)) corrupt = 1;
+        else if (memcmp(line, hex, 64u) == 0) found = 1;
+    }
     if (found) return FP_DENY_REVOKED;
     if (corrupt) return FP_DENY_ERROR;
     return FP_DENY_ALLOWED;
+}
+
+fp_deny_status_t fp_denyset_check(const char *store_dir, const fp_dna_t *dna) {
+    if (!store_dir || !store_dir[0] || !dna) return FP_DENY_ERROR;
+    char hex[65];
+    fp_hex_encode(dna->bytes, FP_DNA_LEN, hex);
+    return denyset_check_hex(store_dir, hex);
 }
 
 fp_err_t fp_denyset_add(const char *store_dir, const fp_dna_t *dna) {
@@ -1298,8 +1507,10 @@ static fp_err_t atomic_flip_current(const char *target_dir, const char *gen_rel)
     if (n1 < 0 || (size_t)n1 >= sizeof(link_tmp) || n2 < 0 || (size_t)n2 >= sizeof(link_dst)) {
         return FP_ERR_BOUNDS;
     }
-    unlink(link_tmp);
-    if (symlink(gen_rel, link_tmp) != 0) return FP_ERR_IO;
+    if (symlink(gen_rel, link_tmp) != 0) {
+        if (errno != EEXIST || unlink(link_tmp) != 0 ||
+            symlink(gen_rel, link_tmp) != 0) return FP_ERR_IO;
+    }
     if (rename(link_tmp, link_dst) != 0) {
         unlink(link_tmp);
         return FP_ERR_IO;
@@ -1327,7 +1538,7 @@ static fp_err_t validate_changeset_table(const uint8_t *cs, size_t cs_len, const
     if (!cs || cs_len == 0 || !allowed_table || !safe_ident(allowed_table)) return FP_ERR_INVALID;
     const uint8_t *raw = NULL;
     size_t raw_len = 0;
-    fp_err_t uerr = unwrap_changeset_blob(NULL, cs, cs_len, allowed_table, 0, &raw, &raw_len);
+    fp_err_t uerr = unwrap_changeset_blob(NULL, cs, cs_len, allowed_table, 0, &raw, &raw_len, NULL);
     if (uerr != FP_OK) return uerr;
     if (!raw || raw_len == 0) return FP_ERR_INTEGRITY;
     sqlite3_changeset_iter *iter = NULL;
@@ -1352,46 +1563,30 @@ static fp_err_t validate_changeset_table(const uint8_t *cs, size_t cs_len, const
     return FP_OK;
 }
 
-/* P0-02 + A7-P0-01 + A8-P0-01/02: Strict destination schema/DDL/trigger/PK compatibility check
- * BEFORE sqlite3changeset_apply()! Requires SFCS1 schema attestation (unless allow_legacy_raw=1
- * for in-memory sqlite3changeset_invert() outputs) and rejects triggers fail-closed. */
-static fp_err_t validate_changeset_schema(sqlite3 *db, const uint8_t *cs, size_t cs_len,
+/* P0-02 + A7-P0-01 + A8-P0-01/02 + M10.2: Strict destination schema/DDL/trigger/PK compatibility check
+ * BEFORE sqlite3changeset_apply() using version-validated schema cache (zero duplicate PRAGMA table_info
+ * or duplicate unwrap_changeset_blob!). */
+static fp_err_t validate_changeset_schema(fp_sql_ctx_t *sql_ctx, const uint8_t *cs, size_t cs_len,
                                           const char *allowed_table, int allow_legacy_raw,
-                                          int *out_op_count) {
+                                          int *out_op_count,
+                                          const uint8_t **out_raw, size_t *out_raw_len) {
     if (out_op_count) *out_op_count = 0;
-    if (!db || !cs || cs_len == 0 || !allowed_table || !safe_ident(allowed_table)) {
+    if (out_raw) *out_raw = NULL;
+    if (out_raw_len) *out_raw_len = 0;
+    if (!sql_ctx || !sql_ctx->db || !cs || cs_len == 0 || !allowed_table || !safe_ident(allowed_table)) {
         return FP_ERR_INVALID;
     }
 
     const uint8_t *raw = NULL;
     size_t raw_len = 0;
-    fp_err_t uerr = unwrap_changeset_blob(db, cs, cs_len, allowed_table, allow_legacy_raw, &raw, &raw_len);
+    const sql_schema_cache_entry_t *sc = NULL;
+    fp_err_t uerr = unwrap_changeset_blob(sql_ctx, cs, cs_len, allowed_table, allow_legacy_raw,
+                                          &raw, &raw_len, &sc);
     if (uerr != FP_OK) return uerr;
-    if (!raw || raw_len == 0) return FP_ERR_INTEGRITY;
+    if (!raw || raw_len == 0 || !sc) return FP_ERR_INTEGRITY;
 
-    char pragma_sql[192];
-    if (snprintf(pragma_sql, sizeof(pragma_sql), "PRAGMA table_info(\"%s\");", allowed_table) >= (int)sizeof(pragma_sql)) {
-        return FP_ERR_BOUNDS;
-    }
-    sqlite3_stmt *ps = NULL;
-    if (sqlite3_prepare_v2(db, pragma_sql, -1, &ps, NULL) != SQLITE_OK) {
-        return FP_ERR_IO;
-    }
-    int db_cols = 0;
-    uint8_t db_pk[256];
-    memset(db_pk, 0, sizeof(db_pk));
-    int prc;
-    while ((prc = sqlite3_step(ps)) == SQLITE_ROW) {
-        int pk_idx = sqlite3_column_int(ps, 5);
-        if (db_cols < (int)sizeof(db_pk)) {
-            db_pk[db_cols] = (pk_idx > 0) ? 1u : 0u;
-        }
-        db_cols++;
-    }
-    sqlite3_finalize(ps);
-    if (prc != SQLITE_DONE) return FP_ERR_IO;
-    if (db_cols <= 0 || db_cols > (int)sizeof(db_pk)) {
-        /* Target table does NOT exist (or exceeds supported column width) -> fail closed! */
+    int db_cols = sc->visible_cols;
+    if (db_cols <= 0 || db_cols > (int)sizeof(sc->visible_pk)) {
         return FP_ERR_INTEGRITY;
     }
 
@@ -1423,13 +1618,13 @@ static fp_err_t validate_changeset_schema(sqlite3 *db, const uint8_t *cs, size_t
         }
         for (int c = 0; c < nCol; c++) {
             uint8_t want_pk = abPK[c] ? 1u : 0u;
-            if (want_pk != db_pk[c]) {
+            if (want_pk != sc->visible_pk[c]) {
                 err = FP_ERR_INTEGRITY;
                 break;
             }
         }
         for (int c = nCol; c < db_cols && err == FP_OK; c++) {
-            if (db_pk[c] != 0u) {
+            if (sc->visible_pk[c] != 0u) {
                 err = FP_ERR_INTEGRITY;
                 break;
             }
@@ -1441,6 +1636,8 @@ static fp_err_t validate_changeset_schema(sqlite3 *db, const uint8_t *cs, size_t
     if (err != FP_OK) return err;
     if (rc != SQLITE_DONE || frc != SQLITE_OK) return FP_ERR_INTEGRITY;
     if (out_op_count) *out_op_count = ops;
+    if (out_raw) *out_raw = raw;
+    if (out_raw_len) *out_raw_len = raw_len;
     return FP_OK;
 }
 
@@ -1479,43 +1676,30 @@ fp_err_t fp_sql_get_progress(fp_sql_ctx_t *ctx, uint64_t *out_seq, char out_dna[
 
 static fp_err_t record_sql_history(fp_sql_ctx_t *sql, uint64_t seq, const char *dna_hex,
                                    const char *prev_dna, uint64_t prev_seq) {
-    sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(
-            sql->db,
-            "INSERT OR REPLACE INTO _fp_sql_history(seq, bundle_dna, prev_dna, prev_seq) VALUES(?,?,?,?);",
-            -1, &s, NULL) != SQLITE_OK) {
-        return FP_ERR_IO;
-    }
+    sqlite3_stmt *s = sql->stmt_ins_hist;
+    sqlite3_reset(s);
     sqlite3_bind_int64(s, 1, (sqlite3_int64)seq);
     sqlite3_bind_text(s, 2, dna_hex, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(s, 3, prev_dna ? prev_dna : "", -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(s, 4, (sqlite3_int64)prev_seq);
     int rc = sqlite3_step(s);
-    sqlite3_finalize(s);
+    sqlite3_reset(s);
     return rc == SQLITE_DONE ? FP_OK : FP_ERR_IO;
 }
 
 static fp_err_t delete_sql_history_seq(fp_sql_ctx_t *sql, uint64_t seq) {
-    sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(sql->db, "DELETE FROM _fp_sql_history WHERE seq=?;",
-                           -1, &s, NULL) != SQLITE_OK) {
-        return FP_ERR_IO;
-    }
+    sqlite3_stmt *s = sql->stmt_del_hist;
+    sqlite3_reset(s);
     sqlite3_bind_int64(s, 1, (sqlite3_int64)seq);
     int rc = sqlite3_step(s);
-    sqlite3_finalize(s);
+    sqlite3_reset(s);
     return rc == SQLITE_DONE ? FP_OK : FP_ERR_IO;
 }
 
 static int lookup_sql_history_by_seq_dna(fp_sql_ctx_t *sql, uint64_t seq, const char *dna_hex,
                                          char out_prev_dna[65], uint64_t *out_prev_seq) {
-    sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(
-            sql->db,
-            "SELECT prev_dna, prev_seq FROM _fp_sql_history WHERE seq=? AND bundle_dna=?;",
-            -1, &s, NULL) != SQLITE_OK) {
-        return -1;
-    }
+    sqlite3_stmt *s = sql->stmt_get_hist;
+    sqlite3_reset(s);
     sqlite3_bind_int64(s, 1, (sqlite3_int64)seq);
     sqlite3_bind_text(s, 2, dna_hex, -1, SQLITE_TRANSIENT);
     int rc = sqlite3_step(s);
@@ -1528,7 +1712,7 @@ static int lookup_sql_history_by_seq_dna(fp_sql_ctx_t *sql, uint64_t seq, const 
     } else if (rc != SQLITE_DONE) {
         found = -1;
     }
-    sqlite3_finalize(s);
+    sqlite3_reset(s);
     return found;
 }
 
@@ -1554,11 +1738,16 @@ static fp_err_t load_and_verify_bundle(const char *store_dir, const fp_dna_t *bu
 /* --- Target Lifecycle Lock (.sf_lifecycle.lock) + Fail-Closed Crash-Recovery Journal --- */
 
 static int acquire_target_lock(const char *target_dir) {
-    if (mkdir_p(target_dir) != FP_OK) return -1;
     char lpath[PATH_MAX];
     int n = snprintf(lpath, sizeof(lpath), "%s/.sf_lifecycle.lock", target_dir);
     if (n < 0 || (size_t)n >= sizeof(lpath)) return -1;
+    /* M10.2: Fast path — target_dir almost always exists; avoid 4-5 mkdir() syscalls unless ENOENT! */
     int fd = open(lpath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0 && errno == ENOENT) {
+        if (mkdir(target_dir, 0755) != 0 && errno != EEXIST &&
+            (errno != ENOENT || mkdir_p(target_dir) != FP_OK)) return -1;
+        fd = open(lpath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    }
     if (fd < 0) return -1;
     while (flock(fd, LOCK_EX) != 0) {
         if (errno == EINTR) continue;
@@ -1589,36 +1778,82 @@ static int is_valid_tx_state(const char *st) {
            strcmp(st, "COMMITTED") == 0;
 }
 
-static fp_err_t tx_journal_write(const char *target_dir, const char *state,
+static fp_err_t tx_journal_write_at(int dirfd, const char *target_dir, const char *state,
                                  uint64_t seq, const char *dna_hex, int has_sql) {
-    if (mkdir_p(target_dir) != FP_OK) return FP_ERR_IO;
+    /* Every caller holds the lifecycle lock, which creates the target on entry. */
     uint64_t uq = atomic_fetch_add(&g_bundle_tmp_seq, 1) + 1u;
-    char tmp[PATH_MAX], dst[PATH_MAX];
-    int n1 = snprintf(tmp, sizeof(tmp), "%s/.sf_tx_journal.tmp.%ld.%llu",
-                      target_dir, (long)getpid(), (unsigned long long)uq);
-    int n2 = snprintf(dst, sizeof(dst), "%s/.sf_tx_journal", target_dir);
-    if (n1 < 0 || (size_t)n1 >= sizeof(tmp) || n2 < 0 || (size_t)n2 >= sizeof(dst)) {
-        return FP_ERR_BOUNDS;
-    }
+    char tmp[96];
+    int n = snprintf(tmp, sizeof(tmp), ".sf_tx_journal.tmp.%ld.%llu",
+                     (long)getpid(), (unsigned long long)uq);
+    if (n < 0 || (size_t)n >= sizeof(tmp) ||
+        strlen(target_dir) + 1u + (size_t)n >= PATH_MAX) return FP_ERR_BOUNDS;
     char line[256];
     int ln = snprintf(line, sizeof(line), "SFTX1 %s %llu %s %d\n",
                       state, (unsigned long long)seq, dna_hex, has_sql ? 1 : 0);
     if (ln <= 0 || (size_t)ln >= sizeof(line)) return FP_ERR_BOUNDS;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    int fd = openat(dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return FP_ERR_IO;
+    fp_err_t err = FP_OK;
     size_t pos = 0;
     while (pos < (size_t)ln) {
         ssize_t w = write(fd, line + pos, (size_t)ln - pos);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            close(fd); unlink(tmp); return FP_ERR_IO;
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) {
+            err = FP_ERR_IO;
+            break;
         }
         pos += (size_t)w;
     }
-    if (fsync(fd) != 0) { close(fd); unlink(tmp); return FP_ERR_IO; }
+    if (err == FP_OK && fsync(fd) != 0) err = FP_ERR_IO;
     close(fd);
-    if (rename(tmp, dst) != 0) { unlink(tmp); return FP_ERR_IO; }
-    return sync_dir_path(target_dir);
+    if (err != FP_OK || renameat(dirfd, tmp, dirfd, ".sf_tx_journal") != 0) {
+        (void)unlinkat(dirfd, tmp, 0);
+        err = FP_ERR_IO;
+    } else if (fsync(dirfd) != 0) {
+        err = FP_ERR_IO;
+    }
+    return err;
+}
+
+static fp_err_t tx_journal_write(const char *target_dir, const char *state,
+                                 uint64_t seq, const char *dna_hex, int has_sql) {
+    int dirfd = open(target_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0) return FP_ERR_IO;
+    fp_err_t err = tx_journal_write_at(dirfd, target_dir, state, seq, dna_hex, has_sql);
+    close(dirfd);
+    return err;
+}
+
+/* Parse the canonical form emitted by tx_journal_write. The reader still
+ * accepts historical whitespace and integer spellings through its fallback. */
+static int tx_journal_parse_canonical(const char *line, size_t length,
+                                      char state_out[32], uint64_t *seq_out,
+                                      char dna_out[65], int *has_sql_out) {
+    if (length < 6u || memcmp(line, "SFTX1 ", 6u) != 0) return 0;
+    const char *state = line + 6;
+    const char *space = strchr(state, ' ');
+    if (!space || space - state >= 32) return 0;
+    size_t state_len = (size_t)(space - state);
+    memcpy(state_out, state, state_len);
+    state_out[state_len] = '\0';
+    if (!is_valid_tx_state(state_out)) return 0;
+
+    const char *number = space + 1;
+    if (*number < '0' || *number > '9') return 0;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long seq = strtoull(number, &end, 10);
+    if (errno == ERANGE || *end != ' ' || seq > UINT64_MAX) return 0;
+
+    const char *dna = end + 1;
+    if ((size_t)(dna - line) + 67u != length || dna[64] != ' ' ||
+        (dna[65] != '0' && dna[65] != '1') || dna[66] != '\n') return 0;
+    memcpy(dna_out, dna, 64u);
+    dna_out[64] = '\0';
+    if (!is_valid_hex64(dna_out)) return 0;
+    *seq_out = (uint64_t)seq;
+    *has_sql_out = dna[65] - '0';
+    return 1;
 }
 
 static tx_journal_status_t tx_journal_read(const char *target_dir, char state_out[32],
@@ -1635,6 +1870,9 @@ static tx_journal_status_t tx_journal_read(const char *target_dir, char state_ou
     close(fd);
     if (r <= 0 || (size_t)r >= sizeof(buf) - 1u) return TXJ_CORRUPTED;
     buf[r] = '\0';
+    if (tx_journal_parse_canonical(buf, (size_t)r, state_out, seq_out, dna_out, has_sql_out)) {
+        return TXJ_VALID;
+    }
 
     char magic[16], st[32], dna[65], extra[8];
     unsigned long long seq = 0;
@@ -1755,7 +1993,7 @@ static fp_err_t stage_bundle_files(const char *store_dir, const fp_bundle_t *b,
         tn < 0 || (size_t)tn >= sizeof(stage_dir)) {
         return FP_ERR_BOUNDS;
     }
-    if (mkdir_p(gen_root) != FP_OK) return FP_ERR_IO;
+    if (mkdir(gen_root, 0755) != 0 && errno != EEXIST) return FP_ERR_IO;
 
     /* Immutable generation fast path: cryptographically verified before reuse! */
     if (verify_sealed_generation(b, gen_dir, dna_hex)) {
@@ -1778,9 +2016,9 @@ static fp_err_t stage_bundle_files(const char *store_dir, const fp_bundle_t *b,
     /* Write generation seal marker before atomic publication */
     fp_err_t serr = write_staged_bytes_at(stage_fd, ".sf_gen_sealed", 0644,
                                           (const uint8_t *)dna_hex, strlen(dna_hex));
-    int sync_ok = (serr == FP_OK && fsync(stage_fd) == 0);
+    /* The seal write syncs its parent, which is the staging directory. */
     close(stage_fd);
-    if (!sync_ok) return serr != FP_OK ? serr : FP_ERR_IO;
+    if (serr != FP_OK) return serr;
 
     /* Publish generation directory atomically; if a corrupt/unsealed dir exists at gen_dir, move aside first */
     if (rename(stage_dir, gen_dir) != 0) {
@@ -1808,23 +2046,20 @@ static fp_err_t bundle_recover_locked(const char *store_dir, const char *target_
     if (js == TXJ_CORRUPTED) return FP_ERR_INTEGRITY; /* Fail-closed: preserve corrupt journal evidence! */
 
     if (strcmp(state, "COMMITTED") == 0) {
-        fp_dna_t cdna;
-        if (fp_hex_decode(dna_hex, cdna.bytes, FP_DNA_LEN) == FP_OK) {
-            fp_deny_status_t ds = fp_denyset_check(store_dir, &cdna);
-            if (ds == FP_DENY_ERROR) return FP_ERR_INTEGRITY;
-            if (ds == FP_DENY_REVOKED) {
-                char cur_link[PATH_MAX];
-                if (snprintf(cur_link, sizeof(cur_link), "%s/current", target_dir) >= (int)sizeof(cur_link)) {
-                    return FP_ERR_BOUNDS;
-                }
-                if (unlink(cur_link) != 0 && errno != ENOENT) return FP_ERR_IO;
-                fp_err_t serr = sync_dir_path(target_dir);
-                if (serr != FP_OK) return serr;
-                char jpath[PATH_MAX];
-                if (snprintf(jpath, sizeof(jpath), "%s/.sf_tx_journal", target_dir) < (int)sizeof(jpath)) {
-                    if (unlink(jpath) != 0 && errno != ENOENT) return FP_ERR_IO;
-                    (void)sync_dir_path(target_dir);
-                }
+        fp_deny_status_t ds = denyset_check_hex(store_dir, dna_hex);
+        if (ds == FP_DENY_ERROR) return FP_ERR_INTEGRITY;
+        if (ds == FP_DENY_REVOKED) {
+            char cur_link[PATH_MAX];
+            if (snprintf(cur_link, sizeof(cur_link), "%s/current", target_dir) >= (int)sizeof(cur_link)) {
+                return FP_ERR_BOUNDS;
+            }
+            if (unlink(cur_link) != 0 && errno != ENOENT) return FP_ERR_IO;
+            fp_err_t serr = sync_dir_path(target_dir);
+            if (serr != FP_OK) return serr;
+            char jpath[PATH_MAX];
+            if (snprintf(jpath, sizeof(jpath), "%s/.sf_tx_journal", target_dir) < (int)sizeof(jpath)) {
+                if (unlink(jpath) != 0 && errno != ENOENT) return FP_ERR_IO;
+                (void)sync_dir_path(target_dir);
             }
         }
         return FP_OK;
@@ -1968,6 +2203,7 @@ static fp_err_t bundle_apply_impl(const char *store_dir, const fp_dna_t *bundle_
     }
     if (has_sql && !sql_ctx) { release_target_lock(lfd); return FP_ERR_INVALID; }
 
+    int target_fd = -1;
     uint8_t *cs_blobs[FP_BUNDLE_MAX_ENTRIES];
     size_t   cs_lens[FP_BUNDLE_MAX_ENTRIES];
     memset(cs_blobs, 0, sizeof(cs_blobs));
@@ -2009,21 +2245,26 @@ static fp_err_t bundle_apply_impl(const char *store_dir, const fp_dna_t *bundle_
     }
 
     if (!sql_only) {
+        target_fd = open(target_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (target_fd < 0) {
+            err = FP_ERR_IO;
+            goto cleanup;
+        }
         /* Record STAGING intent and publish immutable sealed generation dir (does NOT touch `current`!) */
-        err = tx_journal_write(target_dir, "STAGING", expected_seq, dna_hex, track_sql);
+        err = tx_journal_write_at(target_fd, target_dir, "STAGING", expected_seq, dna_hex, track_sql);
         if (err != FP_OK) goto cleanup;
 
         err = stage_bundle_files(store_dir, &b, target_dir, dna_hex);
         if (err != FP_OK) goto cleanup;
 
         /* Persist ACTIVATION_PENDING journal BEFORE SQLite COMMIT so any crash after COMMIT recovers forward */
-        err = tx_journal_write(target_dir, "ACTIVATION_PENDING", expected_seq, dna_hex, track_sql);
+        err = tx_journal_write_at(target_fd, target_dir, "ACTIVATION_PENDING", expected_seq, dna_hex, track_sql);
         if (err != FP_OK) goto cleanup;
     }
 
     /* Apply SQLite changesets & record generation checkpoint in ONE atomic WAL transaction */
     if (track_sql && !sql_already_committed) {
-        if (sqlite3_exec(sql_ctx->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        if (begin_immediate(sql_ctx) != SQLITE_OK) {
             err = FP_ERR_IO;
             goto cleanup;
         }
@@ -2040,18 +2281,16 @@ static fp_err_t bundle_apply_impl(const char *store_dir, const fp_dna_t *bundle_
                 for (uint16_t i = 0; i < b.entry_count && err == FP_OK; i++) {
                     if (b.entries[i].role != FP_ROLE_SQLITE_CHANGESET) continue;
                     int op_cnt = 0;
-                    err = validate_changeset_schema(sql_ctx->db, cs_blobs[i], cs_lens[i],
-                                                    b.entries[i].path, 0, &op_cnt);
-                    if (err != FP_OK) break;
                     const uint8_t *raw_cs = NULL;
                     size_t raw_len = 0;
-                    err = unwrap_changeset_blob(NULL, cs_blobs[i], cs_lens[i],
-                                                b.entries[i].path, 0, &raw_cs, &raw_len);
+                    err = validate_changeset_schema(sql_ctx, cs_blobs[i], cs_lens[i],
+                                                    b.entries[i].path, 0, &op_cnt,
+                                                    &raw_cs, &raw_len);
                     if (err != FP_OK) break;
                     sqlite3_int64 ch_before = sqlite3_total_changes64(sql_ctx->db);
-                    int rc = sqlite3changeset_apply(sql_ctx->db, (int)raw_len, (void *)raw_cs,
-                                                    filter_table, conflict_abort,
-                                                    (void *)b.entries[i].path);
+                    int rc = sqlite3changeset_apply_v2(sql_ctx->db, (int)raw_len, (void *)raw_cs,
+                                                    filter_table, conflict_abort, (void *)b.entries[i].path,
+                                                    NULL, NULL, SQLITE_CHANGESETAPPLY_NOSAVEPOINT);
                     sqlite3_int64 ch_after = sqlite3_total_changes64(sql_ctx->db);
                     if (rc != SQLITE_OK || (op_cnt > 0 && (ch_after - ch_before) != (sqlite3_int64)op_cnt)) {
                         err = FP_ERR_INTEGRITY;
@@ -2064,7 +2303,7 @@ static fp_err_t bundle_apply_impl(const char *store_dir, const fp_dna_t *bundle_
                     err = write_progress(sql_ctx, expected_seq, dna_hex);
                 }
                 if (err == FP_OK) {
-                    err = check_foreign_key_integrity(sql_ctx->db);
+                    err = check_foreign_key_integrity_ctx(sql_ctx);
                 }
                 if (err == FP_OK && !sql_only && fault_mode == 1) {
                     raise(SIGKILL); /* Fault 1: OS SIGKILL BEFORE SQLite COMMIT */
@@ -2099,9 +2338,10 @@ static fp_err_t bundle_apply_impl(const char *store_dir, const fp_dna_t *bundle_
         raise(SIGKILL); /* Fault 3: OS SIGKILL AFTER `current` flip, BEFORE journal COMMITTED */
     }
 
-    err = tx_journal_write(target_dir, "COMMITTED", expected_seq, dna_hex, track_sql);
+    err = tx_journal_write_at(target_fd, target_dir, "COMMITTED", expected_seq, dna_hex, track_sql);
 
 cleanup:
+    if (target_fd >= 0) close(target_fd);
     for (uint16_t i = 0; i < FP_BUNDLE_MAX_ENTRIES; i++) free(cs_blobs[i]);
     release_target_lock(lfd);
     return err;
@@ -2212,7 +2452,7 @@ fp_err_t fp_bundle_apply_chain(const char *store_dir,
 
     /* Execute ALL step_count SQLite migrations in ONE SINGLE atomic WAL transaction! */
     if (!sql_already_committed) {
-        if (sqlite3_exec(sql_ctx->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        if (begin_immediate(sql_ctx) != SQLITE_OK) {
             err = FP_ERR_IO;
             goto cleanup;
         }
@@ -2231,18 +2471,16 @@ fp_err_t fp_bundle_apply_chain(const char *store_dir,
                     for (uint16_t i = 0; i < kb->entry_count && err == FP_OK; i++) {
                         if (kb->entries[i].role != FP_ROLE_SQLITE_CHANGESET) continue;
                         int op_cnt = 0;
-                        err = validate_changeset_schema(sql_ctx->db, mem[k].cs_blobs[i], mem[k].cs_lens[i],
-                                                        kb->entries[i].path, 0, &op_cnt);
-                        if (err != FP_OK) break;
                         const uint8_t *raw_cs = NULL;
                         size_t raw_len = 0;
-                        err = unwrap_changeset_blob(NULL, mem[k].cs_blobs[i], mem[k].cs_lens[i],
-                                                    kb->entries[i].path, 0, &raw_cs, &raw_len);
+                        err = validate_changeset_schema(sql_ctx, mem[k].cs_blobs[i], mem[k].cs_lens[i],
+                                                        kb->entries[i].path, 0, &op_cnt,
+                                                        &raw_cs, &raw_len);
                         if (err != FP_OK) break;
                         sqlite3_int64 ch_before = sqlite3_total_changes64(sql_ctx->db);
-                        int rc = sqlite3changeset_apply(sql_ctx->db, (int)raw_len, (void *)raw_cs,
-                                                        filter_table, conflict_abort,
-                                                        (void *)kb->entries[i].path);
+                        int rc = sqlite3changeset_apply_v2(sql_ctx->db, (int)raw_len, (void *)raw_cs,
+                                                        filter_table, conflict_abort, (void *)kb->entries[i].path,
+                                                        NULL, NULL, SQLITE_CHANGESETAPPLY_NOSAVEPOINT);
                         sqlite3_int64 ch_after = sqlite3_total_changes64(sql_ctx->db);
                         if (rc != SQLITE_OK ||
                             (op_cnt > 0 && (ch_after - ch_before) != (sqlite3_int64)op_cnt)) {
@@ -2262,7 +2500,7 @@ fp_err_t fp_bundle_apply_chain(const char *store_dir,
                     err = write_progress(sql_ctx, final_seq, final_step->dna_hex);
                 }
                 if (err == FP_OK) {
-                    err = check_foreign_key_integrity(sql_ctx->db);
+                    err = check_foreign_key_integrity_ctx(sql_ctx);
                 }
                 if (err == FP_OK) {
                     err = commit_or_rollback(sql_ctx->db);
@@ -2457,7 +2695,7 @@ static fp_err_t bundle_rollback_impl(const char *store_dir,
     }
 
     if (need_sql_rb && step_cnt > 0) {
-        if (sqlite3_exec(sql_ctx->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        if (begin_immediate(sql_ctx) != SQLITE_OK) {
             free(steps);
             release_target_lock(lfd);
             return FP_ERR_IO;
@@ -2479,11 +2717,11 @@ static fp_err_t bundle_rollback_impl(const char *store_dir,
                                           &cs, &cs_len);
                 if (err != FP_OK) break;
 
-                /* A7-P0-01 + A8-P0-01/02: Verify SFCS1 schema hash & unwrap raw bytes BEFORE sqlite3changeset_invert() */
+                /* A7-P0-01 + A8-P0-01/02 + A9-P0-03: Verify SFCS2 schema hash & unwrap raw bytes BEFORE sqlite3changeset_invert() */
                 const uint8_t *raw_cs = NULL;
                 size_t raw_len = 0;
-                err = unwrap_changeset_blob(sql_ctx->db, cs, cs_len, sb->entries[i].path,
-                                            0, &raw_cs, &raw_len);
+                err = unwrap_changeset_blob(sql_ctx, cs, cs_len, sb->entries[i].path,
+                                            0, &raw_cs, &raw_len, NULL);
                 if (err != FP_OK || !raw_cs || raw_len == 0) {
                     free(cs);
                     if (err == FP_OK) err = FP_ERR_INTEGRITY;
@@ -2497,14 +2735,14 @@ static fp_err_t bundle_rollback_impl(const char *store_dir,
                 if (rc != SQLITE_OK) { err = FP_ERR_INTEGRITY; break; }
 
                 int inv_ops = 0;
-                err = validate_changeset_schema(sql_ctx->db, (const uint8_t *)inv, (size_t)inv_len,
-                                                sb->entries[i].path, 1, &inv_ops);
+                err = validate_changeset_schema(sql_ctx, (const uint8_t *)inv, (size_t)inv_len,
+                                                sb->entries[i].path, 1, &inv_ops, NULL, NULL);
                 if (err != FP_OK) { sqlite3_free(inv); break; }
 
                 sqlite3_int64 ch_before = sqlite3_total_changes64(sql_ctx->db);
-                rc = sqlite3changeset_apply(sql_ctx->db, inv_len, inv,
-                                            filter_table, conflict_abort,
-                                            (void *)sb->entries[i].path);
+                rc = sqlite3changeset_apply_v2(sql_ctx->db, inv_len, inv,
+                                            filter_table, conflict_abort, (void *)sb->entries[i].path,
+                                            NULL, NULL, SQLITE_CHANGESETAPPLY_NOSAVEPOINT);
                 sqlite3_int64 ch_after = sqlite3_total_changes64(sql_ctx->db);
                 sqlite3_free(inv);
                 if (rc != SQLITE_OK || (inv_ops > 0 && (ch_after - ch_before) != (sqlite3_int64)inv_ops)) {
@@ -2520,7 +2758,7 @@ static fp_err_t bundle_rollback_impl(const char *store_dir,
             err = write_progress(sql_ctx, target_seq, prev_hex);
         }
         if (err == FP_OK) {
-            err = check_foreign_key_integrity(sql_ctx->db);
+            err = check_foreign_key_integrity_ctx(sql_ctx);
         }
         if (err == FP_OK) {
             err = commit_or_rollback(sql_ctx->db);

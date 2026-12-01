@@ -103,31 +103,37 @@ static fp_err_t atomic_write_file(const char *dir, const char *dest_path,
 
 static fp_err_t read_file_bounded(const char *path, size_t max_size,
                                   uint8_t **out_data, size_t *out_len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
         return errno == ENOENT ? FP_ERR_NOT_FOUND : FP_ERR_IO;
     }
     struct stat st;
-    if (fstat(fileno(f), &st) != 0 || st.st_size < 0) {
-        fclose(f);
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+        close(fd);
         return FP_ERR_IO;
     }
     if ((uint64_t)st.st_size > (uint64_t)max_size) {
-        fclose(f);
+        close(fd);
         return FP_ERR_BOUNDS;
     }
     size_t sz = (size_t)st.st_size;
     uint8_t *buf = malloc(sz > 0 ? sz : 1u);
     if (!buf) {
-        fclose(f);
+        close(fd);
         return FP_ERR_NOMEM;
     }
-    if (sz > 0 && fread(buf, 1, sz, f) != sz) {
-        free(buf);
-        fclose(f);
-        return FP_ERR_IO;
+    size_t offset = 0;
+    while (offset < sz) {
+        ssize_t n = read(fd, buf + offset, sz - offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            free(buf);
+            close(fd);
+            return FP_ERR_IO;
+        }
+        offset += (size_t)n;
     }
-    fclose(f);
+    close(fd);
     *out_data = buf;
     *out_len = sz;
     return FP_OK;

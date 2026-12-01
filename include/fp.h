@@ -93,6 +93,9 @@ fp_merkle_tree_t *fp_merkle_tree_load_index(const char *idx_path, uint64_t expec
 fp_merkle_tree_t *fp_merkle_tree_build_file_cached(const char *obj_path,
                                                    const fp_dna_t *expected_dna,
                                                    uint64_t *out_size);
+/* Caller owns the read-only index descriptor. */
+fp_err_t fp_merkle_prove_from_index_fd(int fd, uint64_t chunk_index,
+                                      fp_merkle_proof_t *out_proof);
 fp_err_t fp_merkle_prove_from_index_file(const char *idx_path, uint64_t chunk_index,
                                          fp_merkle_proof_t *out_proof);
 fp_dna_t fp_merkle_tree_dna(const fp_merkle_tree_t *tree);
